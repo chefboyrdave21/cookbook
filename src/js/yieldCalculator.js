@@ -9,6 +9,56 @@
 const fractionRegExp =
     /^((\d+(?:\s+|(?=[\u00BC-\u00BE\u2150-\u215E])))?(?:([\u00BC-\u00BE\u2150-\u215E])|(\d+)\s*\/\s*(\d+))).*/u;
 
+// Metric amounts are written with decimals, so they are never turned into fractions.
+const metricUnitRegExp =
+    /^\s*(?:mg|g|gr|kg|ml|cl|dl|l|grams?|kilograms?|millilit(?:er|re)s?|lit(?:er|re)s?)\b/iu;
+
+const kitchenDenominators = [2, 3, 4, 8];
+
+const gcd = (a, b) => (b ? gcd(b, a % b) : a);
+
+/*
+    Writes a scaled amount the way it is measured in a kitchen: an exact
+    sixteenth stays as it is, anything else goes to the nearest half, third,
+    quarter or eighth. Returns null when the amount rounds to zero.
+*/
+function toKitchenFraction(amount) {
+    let wholeNumberPart = Math.floor(amount);
+    const rest = amount - wholeNumberPart;
+    let numerator = rest * 16;
+    let denominator = 16;
+
+    if (!Number.isInteger(numerator)) {
+        let smallestError = Infinity;
+        kitchenDenominators.forEach((candidate) => {
+            const candidateNumerator = Math.round(rest * candidate);
+            const error = Math.abs(rest - candidateNumerator / candidate);
+            // On a tie the smaller (earlier) denominator wins.
+            if (error < smallestError - 1e-9) {
+                smallestError = error;
+                numerator = candidateNumerator;
+                denominator = candidate;
+            }
+        });
+    }
+
+    if (numerator === denominator) {
+        wholeNumberPart += 1;
+        numerator = 0;
+    }
+    if (numerator === 0) {
+        return wholeNumberPart ? `${wholeNumberPart}` : null;
+    }
+
+    const div = gcd(numerator, denominator);
+    const fraction = `${numerator / div}/${denominator / div}`;
+    return wholeNumberPart ? `${wholeNumberPart} ${fraction}` : fraction;
+}
+
+function toDecimal(amount) {
+    return amount.toFixed(2).replace(/[.]00$/, '');
+}
+
 function isValidIngredientSyntax(ingredient) {
     /*
         The ingredientSyntaxRegExp checks whether the ingredient string starts with a fraction,
@@ -80,23 +130,9 @@ function recalculateIngredients(ingredients, currentYield, originalYield) {
             }
 
             const decimalAmount = wholeNumberPart + numerator / denominator;
-            let newAmount = (decimalAmount / originalYield) * currentYield;
-            const newWholeNumberPart = parseInt(newAmount, 10);
-            let newNumerator = (newAmount - newWholeNumberPart) * 16;
-            if (newNumerator === 0) {
-                newAmount = `${newWholeNumberPart}`;
-            } else if (Number.isInteger(newNumerator)) {
-                const gcd = (a, b) => (b ? gcd(b, a % b) : a);
-                const div = gcd(newNumerator, 16);
-                newNumerator /= div;
-                const newDenominator = 16 / div;
-                const prefix = newWholeNumberPart
-                    ? `${newWholeNumberPart} `
-                    : '';
-                newAmount = `${prefix}${newNumerator}/${newDenominator}`;
-            } else {
-                newAmount = newAmount.toFixed(2).replace(/[.]00$/, '');
-            }
+            const scaledAmount = (decimalAmount / originalYield) * currentYield;
+            const newAmount =
+                toKitchenFraction(scaledAmount) ?? toDecimal(scaledAmount);
 
             const newIngredient = ingredient.replace(fractionMatch, newAmount);
             return newIngredient;
@@ -104,16 +140,22 @@ function recalculateIngredients(ingredients, currentYield, originalYield) {
 
         // Decimal
         if (isValidIngredientSyntax(ingredient)) {
-            const possibleUnit = ingredient
-                .split(' ')[0]
-                .replace(/[^a-zA-Z]/g, '');
-            const amount = parseFloat(
-                ingredient.split(' ')[0].replace(',', '.'),
-            );
+            const amountText = ingredient.split(' ')[0];
+            const possibleUnit = amountText.replace(/[^a-zA-Z]/g, '');
+            const amount = parseFloat(amountText.replace(',', '.'));
             const unitAndIngredient = ingredient.split(' ').slice(1).join(' ');
 
-            let newAmount = (amount / originalYield) * currentYield;
-            newAmount = newAmount.toFixed(2).replace(/[.]00$/, '');
+            // A whole number like "2 tsp" is scaled to kitchen fractions.
+            // Decimals like "1.5 l" and metric amounts keep decimals.
+            const isWholeNumber = /^\d+[a-zA-Z]*$/.test(amountText);
+            const isMetric = metricUnitRegExp.test(
+                possibleUnit || unitAndIngredient,
+            );
+            const scaledAmount = (amount / originalYield) * currentYield;
+            const newAmount =
+                (isWholeNumber && !isMetric
+                    ? toKitchenFraction(scaledAmount)
+                    : null) ?? toDecimal(scaledAmount);
 
             return `${newAmount}${possibleUnit} ${unitAndIngredient}`;
         }
